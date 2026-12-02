@@ -1,0 +1,30 @@
+services:
+  codexpulse:
+    image: "${CODEXPULSE_IMAGE:-ghcr.io/coffee522/codex-pulse:0.1.0}"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - data:/var/lib/codexpulse
+    environment:
+      TZ: "${TZ:-Asia/Taipei}"
+      CODEXPULSE_INTERVAL_SECONDS: "${CODEXPULSE_INTERVAL_SECONDS:-180}"
+      CODEXPULSE_PING_ENABLED: "${CODEXPULSE_PING_ENABLED:-false}"
+      CODEXPULSE_MODEL: "${CODEXPULSE_MODEL:-gpt-6-luna}"
+      CODEXPULSE_REASONING_EFFORT: "${CODEXPULSE_REASONING_EFFORT:-low}"
+      CODEXPULSE_RPC_TIMEOUT_SECONDS: "${CODEXPULSE_RPC_TIMEOUT_SECONDS:-15}"
+      CODEXPULSE_PING_TIMEOUT_SECONDS: "${CODEXPULSE_PING_TIMEOUT_SECONDS:-60}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+volumes:
+  data:

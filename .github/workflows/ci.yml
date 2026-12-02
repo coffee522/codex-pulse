@@ -1,0 +1,87 @@
+name: Test and publish
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - name: Build and exercise the image with an empty credential volume
+        env:
+          CODEXPULSE_IMAGE: codexpulse:smoke
+          CODEXPULSE_INTERVAL_SECONDS: "2"
+        run: |
+          set -euo pipefail
+          docker build --tag "$CODEXPULSE_IMAGE" .
+          docker run --rm --network none --entrypoint sh "$CODEXPULSE_IMAGE" -ec '
+            test "$(id -u)" = 10001
+            test "$(ls -A /app)" = codexpulse.py
+            test "$(ls -A "$CODEX_HOME")" = config.toml
+            test "$(date +%z)" = +0800
+            test "$(codex --version)" = "codex-cli 0.173.0"
+            codex login --help | grep -F -- --device-auth
+            for flag in --ephemeral --ignore-user-config --ignore-rules --sandbox --disable --skip-git-repo-check; do
+              codex exec --help | grep -F -- "$flag" >/dev/null
+            done
+          '
+          trap 'docker compose down --volumes' EXIT
+          docker compose up -d
+          for attempt in {1..20}; do
+            if docker compose logs codexpulse | grep -F 'ChatGPT login required'; then
+              break
+            fi
+            sleep 1
+          done
+          docker compose logs codexpulse | grep -F 'ChatGPT login required'
+          docker compose logs codexpulse | grep -F 'interval 2s; Ping disabled'
+          docker compose exec -T codexpulse sh -ec 'printf persistent > "$CODEX_HOME/volume-test"'
+          docker compose stop
+          docker compose logs codexpulse | grep -F 'CodexPulse stopped'
+          docker compose up -d --force-recreate
+          docker compose exec -T codexpulse sh -ec 'test "$(cat "$CODEX_HOME/volume-test")" = persistent'
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Publish a versioned and latest multi-architecture image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${TAG#v}"
+          grep -Fx "VERSION = \"$version\"" codexpulse.py
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+          unset GHCR_TOKEN
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE:$version" --tag "$IMAGE:latest" .

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+.codex/
+auth.json
+config.toml
+schedule.json
+monitor.lock
+*.log
