@@ -1,6 +1,6 @@
 services:
   codexpulse:
-    image: "${CODEXPULSE_IMAGE:-ghcr.io/coffee522/codex-pulse:0.1.0}"
+    image: "${CODEXPULSE_IMAGE:-ghcr.io/coffee522/codex-pulse:0.1.1}"
     init: true
     restart: unless-stopped
     read_only: true

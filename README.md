@@ -15,25 +15,36 @@ monitor identifies five-hour and weekly windows by their 300- and
 10,080-minute durations and reports usage and server-provided reset times.
 The default mode only polls for status.
 
-Optional Ping requires an earlier observation of nonzero usage in the current
-five-hour `codex` bucket. It then requires a fresh report with zero usage and
-an advanced reset timestamp between 1 and 30 minutes after the observed boundary.
-The weekly allowance and all returned buckets must be understood, current, and
-available. The model and reasoning effort must be listed by App Server, and a
-second quota read must confirm the transition. First startup with a zero-use
-window, missing fields, delayed or ambiguous resets, and accounts without both
-window lengths can all cause Ping to be skipped. Poll at an interval well below
-30 minutes if Ping is enabled.
+Optional Ping requires two polls at least 30 seconds apart showing 0% usage
+and a reset time that advances with the clock about five hours ahead. This
+allows the first Ping after enabling it even when the volume has no scheduling
+history. Positive usage or a stable reset deadline keeps Ping on hold, since
+small requests can be rounded down to 0%. The monitor records observations
+even in monitor-only mode.
 
-OpenAI documents the five-hour allowance and server reset timestamps. The
-reviewed documentation does not guarantee that a first request starts the
-five-hour window. The rollover rule is a conservative inference from the
-observed timestamps and usage. It may skip a genuine reset. A successful
-request does not establish how the next window will behave.
+After an attempt, the monitor requires a newly observed active deadline to
+pass before it can send another Ping. Positive usage identifies such a
+deadline. A zero-usage deadline must hold steady for at least five minutes
+before it can be used as evidence of an active window. The subsequent rolling
+zero-usage observations must occur shortly after that deadline. The monitor
+also enforces a minimum five-hour interval between attempts. Use a polling
+interval well below 30 minutes for scheduled Ping.
 
-The monitor records the handled reset on disk before trying a Ping; a process
-restart, transport error, or timeout does not trigger another CLI invocation
-for that reset. It also enforces a minimum five-hour interval between attempts.
+The weekly and five-hour `codex` windows and all reported buckets must be
+current and available. Additional well-formed durations are checked for
+exhaustion too. Missing, ambiguous or malformed quota data blocks Ping.
+App Server must list the selected model and reasoning effort, and an extra
+read must confirm that quota is still available. This check tolerates small
+reset timestamp differences. The monitor records the attempt before invoking
+the CLI, so rolling 0% readings, restarts, and CLI failures or timeouts cannot
+by themselves trigger another attempt. State from 0.1.0 is read in place.
+
+On one NAS account, the reported five-hour reset moved forward with the clock
+after usage reached 0%. OpenAI's documentation does not guarantee that the
+first request starts the five-hour window. Whether that account's first
+request fixes the reported deadline is still unverified. Fixed or ambiguous
+reports can cause an otherwise valid Ping to be skipped.
+
 Use a single deployment per account. Different volumes do not share scheduling
 state. Keep the NAS clock synchronized. Quota reads and model requests are
 separate service operations, so concurrent activity elsewhere on the account
@@ -52,7 +63,7 @@ Apply changes with `docker compose up -d`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `CODEXPULSE_IMAGE` | `ghcr.io/coffee522/codex-pulse:0.1.0` | Compose image reference |
+| `CODEXPULSE_IMAGE` | `ghcr.io/coffee522/codex-pulse:0.1.1` | Compose image reference |
 | `CODEXPULSE_INTERVAL_SECONDS` | `180` | Seconds between polls |
 | `CODEXPULSE_PING_ENABLED` | `false` | Set `true` to enable scheduled Ping |
 | `CODEXPULSE_MODEL` | `gpt-6-luna` | Exact model identifier |
@@ -90,13 +101,13 @@ stop and remove the container while keeping the volume.
 ```sh
 mkdir -p "$HOME/codexpulse"
 cd "$HOME/codexpulse"
-curl -fsSL https://raw.githubusercontent.com/coffee522/codex-pulse/v0.1.0/compose.yaml -o compose.yaml
+curl -fsSL https://raw.githubusercontent.com/coffee522/codex-pulse/v0.1.1/compose.yaml -o compose.yaml
 docker compose pull
 docker compose up -d
 ```
 
-Compose 預設使用 `ghcr.io/coffee522/codex-pulse:0.1.0`。若只想下載映像，
-可直接執行 `docker pull ghcr.io/coffee522/codex-pulse:0.1.0`。
+Compose 預設使用 `ghcr.io/coffee522/codex-pulse:0.1.1`。若只想下載映像，
+可直接執行 `docker pull ghcr.io/coffee522/codex-pulse:0.1.1`。
 
 在 ChatGPT **設定 → 安全性**開啟 Device Code 登入。若使用受管工作區，
 這項功能可能需要管理員啟用。在 NAS shell 執行：
@@ -129,14 +140,16 @@ CODEXPULSE_INTERVAL_SECONDS=180
 docker compose up -d
 ```
 
-更新時，保留 `.env` 中的原有設定，並將 `CODEXPULSE_IMAGE` 設成已發布的版本。
-若使用 `ghcr.io/coffee522/codex-pulse:latest`，每次拉取可取得最新發布版本。
-維持原本部署目錄及 Compose 專案名稱，容器會重用同一個 volume。
+從 0.1.0 更新時，在原本的部署目錄修改 `compose.yaml` 的預設映像標籤。
+以下指令只替換原映像版本，保留 `.env`、Compose 專案名稱和原有 volume。
+如果 `.env` 另外指定了舊的 `CODEXPULSE_IMAGE`，本次升級指令會優先採用 0.1.1。
 
 ```sh
-docker compose pull
-docker compose up -d
-docker compose logs --tail 50 codexpulse
+sed 's|ghcr.io/coffee522/codex-pulse:0\.1\.0|ghcr.io/coffee522/codex-pulse:0.1.1|g' compose.yaml > compose.yaml.new &&
+  mv compose.yaml.new compose.yaml
+sudo env CODEXPULSE_IMAGE=ghcr.io/coffee522/codex-pulse:0.1.1 docker compose pull codexpulse &&
+  sudo env CODEXPULSE_IMAGE=ghcr.io/coffee522/codex-pulse:0.1.1 docker compose up -d codexpulse
+sudo docker compose logs --tail 50 codexpulse
 ```
 
 ### 常見問題

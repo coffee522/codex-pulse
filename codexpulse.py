@@ -10,15 +10,19 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SHORT = 300
+SHORT_SECONDS = SHORT * 60
 WEEK = 10080
 GRACE = 60
 MAX_RESET_DELAY = 1800
+MIN_IDLE_OBSERVATION = 30
+MIN_FIXED_OBSERVATION = 300
+RESET_JITTER = 5
 LOG = logging.getLogger("codexpulse")
 AUTH_CONFIG = ("-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"')
 PROMPT = "Reply with exactly Pong. Do not use any tools or do anything else."
@@ -212,7 +216,7 @@ def read_quota(result):
                 continue
             minutes, used, reset = (raw.get(key) for key in ("windowDurationMins", "usedPercent", "resetsAt"))
             if (
-                type(minutes) is not int or minutes not in (SHORT, WEEK)
+                type(minutes) is not int or minutes <= 0
                 or type(used) not in (int, float) or not 0 <= used <= 100
                 or type(reset) is not int or not 0 < reset < 253402214400
                 or (bucket, minutes) in quota.windows
@@ -229,16 +233,22 @@ class State:
     observed_reset: int = 0
     handled_reset: int = 0
     last_attempt: int = 0
+    zero_at: int = 0
+    zero_reset: int = 0
 
     @classmethod
     def load(cls, path):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if set(raw) != {"observed_reset", "handled_reset", "last_attempt"} or any(
-                type(value) is not int or value < 0 for value in raw.values()
-            ):
+            original = {"observed_reset", "handled_reset", "last_attempt"}
+            if not isinstance(raw, dict) or set(raw) not in (original, original | {"zero_at", "zero_reset"}):
                 raise ValueError
-            return cls(**raw)
+            if any(type(value) is not int or not 0 <= value < 253402214400 for value in raw.values()):
+                raise ValueError
+            state = cls(**raw)
+            if bool(state.zero_at) != bool(state.zero_reset):
+                raise ValueError
+            return state
         except FileNotFoundError:
             return cls()
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
@@ -264,24 +274,73 @@ class State:
 
 
 def decide(quota, state, now):
-    """Return updated state, an eligible reset (if any), and a log message."""
+    """Return updated observations and a skip reason, or None when eligible."""
     window = quota.windows.get(("codex", SHORT))
     blocker = quota.blocker(now)
-    if quota.unknown or window is None or not window.current(now):
-        return state, None, blocker or "waiting for the server to confirm the reset"
-    old = state.observed_reset
+    cleared = replace(state, zero_at=0, zero_reset=0)
+    if window is None or not window.current(now):
+        return cleared, blocker or "waiting for a current five-hour window"
     if window.used > 0:
-        if window.reset > max(old, state.handled_reset):
-            state = State(window.reset, state.handled_reset, state.last_attempt)
-        return state, None, blocker or "waiting for a fresh five-hour window"
-    if not old or not old + GRACE <= now <= old + MAX_RESET_DELAY:
-        return state, None, blocker or "waiting for an observed five-hour boundary"
-    if window.reset < old + SHORT * 60 - GRACE:
-        return state, None, blocker or "waiting for an advanced five-hour reset time"
-    state = State(0, old, state.last_attempt)
-    if blocker or (state.last_attempt and now - state.last_attempt < SHORT * 60):
-        return state, None, blocker or "waiting for the minimum interval between attempts"
-    return state, old, "five-hour rollover observed"
+        if window.reset > max(state.observed_reset, state.handled_reset):
+            cleared = replace(cleared, observed_reset=window.reset)
+        return cleared, blocker or "five-hour window is in use"
+    if blocker:
+        return cleared, blocker
+
+    observation = replace(state, zero_at=now, zero_reset=window.reset)
+    elapsed = now - state.zero_at
+    if not state.zero_at or not 0 < elapsed <= MAX_RESET_DELAY:
+        return observation, "waiting for a second zero-usage observation"
+    if elapsed < MIN_IDLE_OBSERVATION:
+        return state, "waiting for a separated zero-usage observation"
+
+    advance = window.reset - state.zero_reset
+    if abs(advance) <= RESET_JITTER:
+        if elapsed < MIN_FIXED_OBSERVATION:
+            return state, "zero usage with a fixed reset time"
+        # A small request can round down to zero. A stable deadline can
+        # establish an active window, but can never authorize a Ping.
+        if window.reset > max(state.observed_reset, state.handled_reset):
+            observation = replace(observation, observed_reset=window.reset)
+        return observation, "zero usage with a fixed reset time"
+    if (
+        abs(advance - elapsed) > RESET_JITTER
+        or not near_full_window(state.zero_at, state.zero_reset)
+        or not near_full_window(now, window.reset)
+    ):
+        return observation, "waiting for consistent zero-usage reset times"
+
+    old = state.observed_reset
+    if old and state.zero_at < old + GRACE:
+        return observation, "waiting for two observations after the five-hour boundary"
+    if state.last_attempt:
+        if now - state.last_attempt < SHORT_SECONDS:
+            return observation, "waiting for the minimum interval between attempts"
+        if old <= state.handled_reset or now > old + MAX_RESET_DELAY:
+            return observation, "waiting for a new observed five-hour boundary after the last attempt"
+    return observation, None
+
+
+def near_full_window(now, reset):
+    return abs(reset - now - SHORT_SECONDS) <= GRACE
+
+
+def preflight_blocker(first, refreshed, now, fresh_now):
+    blocker = refreshed.blocker(fresh_now)
+    if blocker:
+        return blocker
+    window = first.windows["codex", SHORT]
+    latest = refreshed.windows["codex", SHORT]
+    elapsed = fresh_now - now
+    if (
+        not 0 <= elapsed <= GRACE
+        or latest.used != 0
+        or not near_full_window(fresh_now, latest.reset)
+        or abs(latest.reset - window.reset - elapsed) > RESET_JITTER
+        or first.windows.keys() != refreshed.windows.keys()
+    ):
+        return "allowance changed during preflight"
+    return None
 
 
 def model_available(server, model, effort):
@@ -352,33 +411,39 @@ def poll(settings, cwd, state_path, stop):
         now = int(time.time())
         for window in quota.windows.values():
             reset = datetime.fromtimestamp(window.reset).astimezone().isoformat(timespec="seconds")
-            LOG.info("%s %s: %g%% used, reset %s", window.bucket, "5h" if window.minutes == SHORT else "weekly",
-                     window.used, reset)
+            label = {SHORT: "5h", WEEK: "weekly"}.get(window.minutes, f"{window.minutes}min")
+            LOG.info("%s %s: %g%% used, reset %s", window.bucket, label, window.used, reset)
+        if abs((now - started_wall) - (time.monotonic() - started_mono)) > RESET_JITTER:
+            raise PulseError("Clock changed during polling; Ping skipped")
+
+        previous = State.load(state_path)
+        state, reason = decide(quota, previous, now)
+        if state != previous:
+            state.save(state_path)
         if not settings.enabled:
             LOG.info("Ping disabled; %s", quota.blocker(now) or "allowances available")
             return
-        previous = State.load(state_path)
-        state, candidate, reason = decide(quota, previous, now)
-        if candidate is None:
-            if state != previous:
-                state.save(state_path)
+        if reason:
             LOG.info("Ping skipped: %s", reason)
             return
 
-        # Consume the edge even when preflight fails. Never retry an ambiguous submission.
-        state.save(state_path)
         if not model_available(server, settings.model, settings.effort):
             raise PulseError("Configured model or reasoning effort is unavailable; Ping skipped")
         refreshed = read_quota(server.call("account/rateLimits/read"))
         fresh_now = int(time.time())
-        if abs((fresh_now - started_wall) - (time.monotonic() - started_mono)) > 5:
+        if abs((fresh_now - started_wall) - (time.monotonic() - started_mono)) > RESET_JITTER:
             raise PulseError("Clock changed during polling; Ping skipped")
-        _, confirmed, reason = decide(refreshed, previous, fresh_now)
-        if confirmed != candidate or quota.windows.get(("codex", SHORT)) != refreshed.windows.get(("codex", SHORT)):
-            LOG.info("Ping skipped: allowance changed during preflight (%s)", reason)
+        reason = preflight_blocker(quota, refreshed, now, fresh_now)
+        if reason:
+            # Keep evidence of activity, but start zero-usage confirmation over.
+            state, _ = decide(refreshed, state, fresh_now)
+            replace(state, zero_at=0, zero_reset=0).save(state_path)
+            LOG.info("Ping skipped after preflight: %s", reason)
             return
     if not stop.is_set():
-        State(0, candidate, int(time.time())).save(state_path)
+        # Record the attempt before starting the CLI, including ambiguous failures.
+        handled = max(state.handled_reset, state.observed_reset, fresh_now)
+        State(handled_reset=handled, last_attempt=fresh_now).save(state_path)
         LOG.info("Sending one scheduled Ping")
         ping(settings, cwd, stop)
 
